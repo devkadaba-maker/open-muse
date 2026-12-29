@@ -1,0 +1,14 @@
+{
+  "name": "open-muse",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open Muse — local-first macOS AI web agent with zero-cost Gemini CLI, warm persistent Playwright, blind Proton Pass injection, and HITL approval gates.",
+  "scripts": {
+    "dev": "npm --prefix desktop run dev",
+    "build": "npm --prefix desktop run build",
+    "package:mac": "mkdir -p \"$HOME/.open-muse\" && ln -sfn \"$(pwd)/mcp-server/.venv\" \"$HOME/.open-muse/venv\" && npm --prefix desktop run package:mac",
+    "open:mac": "open \"desktop/release/mac-arm64/Open Muse.app\"",
+    "typecheck": "npm --prefix desktop run typecheck",
+    "test": "npm --prefix desktop run test"
+  }
+}

@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+desktop/node_modules/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Build outputs
+desktop/.next/
+desktop/out/
+desktop/dist-electron/
+desktop/release/
+*.tsbuildinfo
+
+# Python virtual environment & caches
+mcp-server/.venv/
+mcp-server/__pycache__/
+mcp-server/tests/__pycache__/
+mcp-server/.pytest_cache/
+.pytest_cache/
+*.pyc
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

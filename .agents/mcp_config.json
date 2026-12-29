@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "open-muse-mcp": {
+      "command": "./mcp-server/.venv/bin/python",
+      "args": ["./mcp-server/server.py"],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "OPEN_MUSE_BRIDGE_URL": "http://127.0.0.1:47821"
+      },
+      "tools": {
+        "browser_navigate": { "eager": true },
+        "browser_click": { "eager": true },
+        "browser_type": { "eager": true },
+        "browser_read_page": { "eager": true },
+        "browser_scroll": { "eager": true },
+        "browser_back": { "eager": true },
+        "browser_forward": { "eager": true },
+        "browser_tabs": { "eager": true },
+        "blind_login": { "eager": true },
+        "blind_fill_2fa": { "eager": true }
+      }
+    }
+  }
+}

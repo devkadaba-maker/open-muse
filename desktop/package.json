@@ -1,0 +1,89 @@
+{
+  "name": "open-muse-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open Muse Desktop — Native macOS Electron + Next.js interface for Gemini CLI, warm Playwright browser, and Proton Pass",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev:next": "next dev --hostname 127.0.0.1 --port 3000",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "dev": "npm run build:electron && concurrently -k -n next,tsc,electron \"npm run dev:next\" \"tsc -p tsconfig.electron.json --watch\" \"wait-on http://127.0.0.1:3000 dist-electron/main.js dist-electron/preload.js && OPEN_MUSE_DEV_URL=http://127.0.0.1:3000 electron .\"",
+    "build": "next build && npm run build:electron",
+    "start": "npm run build && electron .",
+    "package:mac": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --arm64",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "npm run build:electron && node --test electron/__tests__/*.test.mjs"
+  },
+  "build": {
+    "appId": "com.openmuse.desktop",
+    "productName": "Open Muse",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../mcp-server",
+        "to": "mcp-server",
+        "filter": [
+          "**/*.py",
+          "requirements.txt",
+          "!**/.venv/**",
+          "!**/tests/**",
+          "!**/__pycache__/**",
+          "!**/.pytest_cache/**"
+        ]
+      },
+      {
+        "from": "../GEMINI.md",
+        "to": "workspace/GEMINI.md"
+      }
+    ],
+    "mac": {
+      "icon": "build/icon.icns",
+      "category": "public.app-category.productivity",
+      "identity": null,
+      "target": [
+        {
+          "target": "dir",
+          "arch": ["arm64"]
+        },
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        }
+      ]
+    },
+    "dmg": {
+      "contents": [
+        { "x": 130, "y": 220 },
+        { "x": 410, "y": 220, "type": "link", "path": "/Applications" }
+      ]
+    }
+  },
+  "dependencies": {
+    "lucide-react": "^1.96.0",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "concurrently": "^10.1.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.3",
+    "wait-on": "^9.5.1"
+  }
+}

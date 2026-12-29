@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "open-muse-mcp": {
+      "command": "./mcp-server/.venv/bin/python",
+      "args": ["./mcp-server/server.py"],
+      "cwd": ".",
+      "trust": true,
+      "timeout": 300000,
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "OPEN_MUSE_BRIDGE_URL": "http://127.0.0.1:47821"
+      }
+    }
+  }
+}
