@@ -11,6 +11,7 @@ import {
   PanelRightClose,
   Plus,
   RotateCw,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import type { BrowserModeState, BrowserPreviewFrame } from "@/types/openMuse";
@@ -20,7 +21,10 @@ interface BrowserPreviewProps {
   mode: BrowserModeState;
   electronReady: boolean;
   toggling: boolean;
+  googleSignInBusy: boolean;
+  googleSignInError?: string | null;
   onToggleTakeover: () => void;
+  onToggleGoogleSignIn: () => void;
   onNavigate: (url: string) => void;
   onBack: () => void;
   onForward: () => void;
@@ -49,7 +53,10 @@ export function BrowserPreview({
   mode,
   electronReady,
   toggling,
+  googleSignInBusy,
+  googleSignInError,
   onToggleTakeover,
+  onToggleGoogleSignIn,
   onNavigate,
   onBack,
   onForward,
@@ -88,13 +95,23 @@ export function BrowserPreview({
     };
   }, []);
 
-  const badgeLabel = mode.takeoverActive
-    ? engineName === "cdp"
-      ? "Chrome CDP"
-      : "Interactive"
-    : engineName === "chrome"
-      ? "Chrome"
-      : "Headless";
+  useEffect(() => {
+    if (!mode.nativeSignInActive && electronReady) {
+      setStreamKey((k) => k + 1);
+    }
+  }, [mode.nativeSignInActive, electronReady]);
+
+  const badgeLabel = mode.nativeSignInActive
+    ? "Google Sign-In"
+    : mode.takeoverActive
+      ? engineName === "cdp"
+        ? "Chrome CDP"
+        : "Interactive"
+      : engineName === "chrome"
+        ? "Chrome"
+        : "Headless";
+
+  const isGoogleAuthPage = displayUrl.toLowerCase().includes("accounts.google.com");
 
   const scheduleReconnect = () => {
     setStreamConnected(false);
@@ -147,14 +164,16 @@ export function BrowserPreview({
           </span>
           <span
             className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${
-              mode.takeoverActive
-                ? "border-amber-500/30 bg-amber-500/15 text-amber-300"
-                : "border-[#2a2e37] bg-[#1e2128] text-gray-400"
+              mode.nativeSignInActive
+                ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                : mode.takeoverActive
+                  ? "border-amber-500/30 bg-amber-500/15 text-amber-300"
+                  : "border-[#2a2e37] bg-[#1e2128] text-gray-400"
             }`}
           >
             {badgeLabel}
           </span>
-          {streamConnected && (
+          {streamConnected && !mode.nativeSignInActive && (
             <span className="rounded border border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-emerald-300">
               LIVE
             </span>
@@ -278,7 +297,17 @@ export function BrowserPreview({
           onWheel={handleVideoWheel}
           className="relative overflow-hidden rounded-lg border border-[#262930] bg-[#0c0d0f]"
         >
-          {electronReady ? (
+          {mode.nativeSignInActive ? (
+            <div className="flex aspect-[16/10] flex-col items-center justify-center px-5 text-center">
+              <ShieldCheck className="mb-2 h-6 w-6 text-emerald-400" />
+              <p className="text-xs font-medium text-gray-200">
+                Native Chrome open for Google Sign-In
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-gray-400">
+                Complete sign-in in the Chrome window, then close Chrome or click Finish Sign-In &amp; Resume below.
+              </p>
+            </div>
+          ) : electronReady ? (
             <>
               <img
                 key={streamKey}
@@ -326,25 +355,34 @@ export function BrowserPreview({
         </div>
 
         <div className="text-[11px] text-gray-500">
-          {streamConnected
-            ? "Live CDP video stream active — click or scroll directly on the preview."
-            : preview?.timestamp
-              ? `Updated ${new Date(preview.timestamp).toLocaleTimeString()}`
-              : "Background Chromium pre-warmed"}
+          {mode.nativeSignInActive
+            ? "Paused while you authenticate cleanly in un-automated Chrome."
+            : streamConnected
+              ? "Live CDP video stream active — click or scroll directly on the preview."
+              : preview?.timestamp
+                ? `Updated ${new Date(preview.timestamp).toLocaleTimeString()}`
+                : "Background Chromium pre-warmed"}
         </div>
 
         <div className="mt-auto rounded-lg border border-[#262930] bg-[#181a1e] p-3">
           <p className="text-xs leading-relaxed text-gray-400">
-            {engineName === "cdp"
-              ? "Attached directly to Google Chrome via CDP. All clicks and cookies share your live browser."
-              : mode.takeoverActive
-                ? "The browser window is visible on your screen. Complete any CAPTCHA or check, then click Hand Back."
-                : "Browsing runs silently in the background. Take over temporarily if a site needs full keyboard control."}
+            {mode.nativeSignInActive
+              ? "Google cookies saved in Chrome will carry straight back into Open Muse once you resume."
+              : engineName === "cdp"
+                ? "Attached directly to Google Chrome via CDP. All clicks and cookies share your live browser."
+                : mode.takeoverActive
+                  ? "The browser window is visible on your screen. Complete any CAPTCHA or check, then click Hand Back."
+                  : "Browsing runs silently in the background. Take over temporarily if a site needs full keyboard control."}
           </p>
-          {engineName !== "cdp" && (
+          {googleSignInError && (
+            <p className="mt-2 rounded border border-red-500/35 bg-red-950/25 px-2.5 py-1.5 text-[11px] text-red-200">
+              {googleSignInError}
+            </p>
+          )}
+          {engineName !== "cdp" && !mode.nativeSignInActive && (
             <button
               type="button"
-              disabled={toggling}
+              disabled={toggling || googleSignInBusy}
               onClick={onToggleTakeover}
               className={`mt-3 flex w-full items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
                 mode.takeoverActive
@@ -359,6 +397,27 @@ export function BrowserPreview({
                   : mode.takeoverActive
                     ? "Hand Back to Agent"
                     : "Take Over Browser"}
+              </span>
+            </button>
+          )}
+          {engineName !== "cdp" && (
+            <button
+              type="button"
+              disabled={toggling || googleSignInBusy}
+              onClick={onToggleGoogleSignIn}
+              className={`mt-2 flex w-full items-center justify-center gap-2 rounded-md border px-3 py-2 text-xs font-medium transition-colors disabled:opacity-50 ${
+                mode.nativeSignInActive || isGoogleAuthPage
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                  : "border-[#2a2e37] bg-[#16181d] text-gray-300 hover:bg-[#202329] hover:text-gray-100"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              <span>
+                {googleSignInBusy
+                  ? "Updating browser..."
+                  : mode.nativeSignInActive
+                    ? "Finish Sign-In & Resume"
+                    : "Sign in with Google"}
               </span>
             </button>
           )}

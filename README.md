@@ -53,11 +53,12 @@ flowchart LR
 ### 1. Live CDP Video Stream & Multi-Engine Browsing
 
 - **Demand-driven MJPEG stream (`GET /stream`):** Frames stream straight from Chromium's `Page.startScreencast` through Electron's authenticated loopback proxy (`127.0.0.1:47821`) to `<img>` in the sidebar, with automatic reconnects and interactive click (`POST /input/click`) and wheel (`POST /input/wheel`) forwarding.
-- **Zero cursor/keyboard hijacking:** Headless Chromium runs with a persistent profile (`~/.open-muse/chrome-profile`) so cookies and sessions stay warm between launches. Click **Take Over (`⌘⇧B`)** to pop open a visible window for CAPTCHAs or manual verification, then hand control back.
+- **Zero cursor/keyboard hijacking:** Persistent background browsing runs with an isolated Chrome/Chromium profile (`~/.open-muse/chrome-profile` for System Chrome / CDP, `~/.open-muse/chromium-profile` for bundled Chromium) so cookies and sessions stay warm between launches without interfering with each other. Click **Take Over (`⌘⇧B`)** to show the window temporarily for CAPTCHAs, then hand control back.
+- **Native Google Sign-In Handoff:** Because Google (`accounts.google.com`) blocks automated Chromium flags (`--enable-automation`, `--remote-debugging-pipe`) and Playwright's default `--use-mock-keychain` cannot read real Chrome's macOS Keychain (`v11`) cookies, clicking **Sign in with Google** pauses Playwright cleanly, opens un-automated `/Applications/Google Chrome.app` on `~/.open-muse/chrome-profile`, and resumes headless System Chrome using macOS Keychain cookies once you finish signing in.
 - **Three selectable browser engines** in **Settings (`⌘,`)**:
-  1. **Background Chromium (Recommended):** Bundled headless Playwright Chromium with isolated persistent state.
-  2. **System Google Chrome:** Launches `/Applications/Google Chrome.app` with an isolated Open Muse profile.
-  3. **Attach to Chrome via CDP:** Connects to a live Chrome remote-debugging session on `http://127.0.0.1:9222` to reuse your existing tabs and cookies.
+  1. **System Google Chrome (Recommended on macOS):** Launches `/Applications/Google Chrome.app` quietly with macOS Keychain cookie support for Google Sign-In compatibility.
+  2. **Background Chromium:** Bundled headless Playwright Chromium with its own isolated persistent state (`~/.open-muse/chromium-profile`).
+  3. **Attach to Chrome via CDP:** Connects to a live Chrome remote-debugging session on `http://127.0.0.1:9222` sharing the same `~/.open-muse/chrome-profile`.
 
 ---
 

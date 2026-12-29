@@ -116,6 +116,24 @@ def normalize_url(raw_url: str) -> str:
     return cleaned
 
 
+def _detect_google_signin_notice(url: str, visible_text: str) -> str:
+    lower_url = (url or "").lower()
+    lower_text = (visible_text or "").lower()
+    if (
+        "accounts.google.com" in lower_url
+        or "this browser or app may not be secure" in lower_text
+        or "couldn't sign you in" in lower_text
+        or "could not sign you in" in lower_text
+    ):
+        return (
+            "[GOOGLE SIGN-IN NOTE] Google authentication detected. Automated Playwright browsers are "
+            "often rejected by accounts.google.com; ask the user to click 'Sign in with Google' in "
+            "the Live Browser drawer (or Settings) to sign in once in un-automated native Chrome, "
+            "then resume so Open Muse inherits the authenticated session cookies automatically."
+        )
+    return ""
+
+
 def format_page_summary(summary: dict[str, Any]) -> str:
     """Render a compact, token-efficient summary of the active page with @ref handles."""
     url = summary.get("url") or ""
@@ -124,11 +142,14 @@ def format_page_summary(summary: dict[str, Any]) -> str:
     has_otp = bool(summary.get("hasOtpField"))
     elements = summary.get("interactiveElements") or []
     visible_text = (summary.get("visibleText") or "").strip()
+    google_notice = _detect_google_signin_notice(str(url), visible_text)
 
     lines = [
         f"Title: {title}",
         f"URL: {url}",
     ]
+    if google_notice:
+        lines.append(google_notice)
     if has_login:
         lines.append("Notice: Login/password form detected. Use blind_login(domain, reason) to authenticate safely.")
     if has_otp:
@@ -814,6 +835,13 @@ async def _start_http_server(
                 return
 
             if method == "GET" and path == "/stream":
+                if runtime.browser._paused:
+                    await _write_json(
+                        writer,
+                        "503 Service Unavailable",
+                        {"error": "Browser paused for native sign-in"},
+                    )
+                    return
                 queue, seed_frame = await runtime.browser.subscribe_stream()
                 try:
                     writer.write(
@@ -871,6 +899,19 @@ async def _start_http_server(
 
             if method == "POST" and path == "/control/state":
                 result = await runtime.browser.get_state()
+                await _write_json(writer, "200 OK", result)
+                return
+
+            if method == "POST" and path == "/control/pause":
+                result = await runtime.browser.pause_for_native_auth()
+                await _write_json(writer, "200 OK", result)
+                return
+
+            if method == "POST" and path == "/control/resume":
+                result = await runtime.browser.resume_from_native_auth(
+                    engine=str(payload.get("engine") or "") or None,
+                    url=str(payload.get("url") or ""),
+                )
                 await _write_json(writer, "200 OK", result)
                 return
 

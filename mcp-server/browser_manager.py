@@ -21,9 +21,12 @@ from playwright.async_api import Browser, BrowserContext, CDPSession, Page, Play
 logger = logging.getLogger("open_muse.browser")
 
 _DEFAULT_BRIDGE_URL = "http://127.0.0.1:47821"
-_DEFAULT_PROFILE_DIR = Path.home() / ".open-muse" / "chrome-profile"
+_DEFAULT_CHROME_PROFILE_DIR = Path.home() / ".open-muse" / "chrome-profile"
+_DEFAULT_CHROMIUM_PROFILE_DIR = Path.home() / ".open-muse" / "chromium-profile"
+_DEFAULT_PROFILE_DIR = _DEFAULT_CHROME_PROFILE_DIR
 _DEFAULT_STATE_FILE = Path.home() / ".open-muse" / "browser-state.json"
 _DEFAULT_CONFIG_FILE = Path.home() / ".open-muse" / "config.json"
+_SYSTEM_CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 
 _INTERACTIVE_EXTRACTOR_JS = """
 () => {
@@ -200,22 +203,26 @@ class BrowserManager:
     ) -> None:
         self.bridge_url = (bridge_url or os.environ.get("OPEN_MUSE_BRIDGE_URL") or _DEFAULT_BRIDGE_URL).rstrip("/")
         raw_profile = profile_dir or os.environ.get("OPEN_MUSE_PROFILE_DIR")
-        self.profile_dir = Path(raw_profile).expanduser() if raw_profile else _DEFAULT_PROFILE_DIR
+        self._explicit_profile_dir: Path | None = Path(raw_profile).expanduser() if raw_profile else None
         raw_state = state_file or os.environ.get("OPEN_MUSE_STATE_FILE")
         self.state_file = Path(raw_state).expanduser() if raw_state else _DEFAULT_STATE_FILE
 
         user_cfg = _read_user_config()
+        default_engine = (
+            "chrome" if sys.platform == "darwin" and _SYSTEM_CHROME_BIN.exists() else "chromium"
+        )
         raw_engine = (
             engine
             or os.environ.get("OPEN_MUSE_BROWSER_ENGINE")
-            or str(user_cfg.get("browserEngine") or "chromium")
+            or str(user_cfg.get("browserEngine") or default_engine)
         ).strip().lower()
-        self.engine = raw_engine if raw_engine in ("chromium", "chrome", "cdp") else "chromium"
+        self.engine = raw_engine if raw_engine in ("chromium", "chrome", "cdp") else default_engine
         self.cdp_url = (
             cdp_url
             or os.environ.get("OPEN_MUSE_CDP_URL")
             or str(user_cfg.get("cdpUrl") or "http://127.0.0.1:9222")
         ).strip()
+        self.profile_dir = self._resolve_profile_dir()
 
         self._explicit_headless = headless
         self.headless = True if headless is None else headless
@@ -226,6 +233,7 @@ class BrowserManager:
         self._cdp_browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._active_page: Page | None = None
+        self._paused: bool = False
         self._lock = asyncio.Lock()
         self._http_client: httpx.AsyncClient | None = None
         self._last_url: str = self._load_saved_url()
@@ -322,7 +330,42 @@ class BrowserManager:
         except Exception:
             pass
 
+    def _resolve_profile_dir(self) -> Path:
+        if self._explicit_profile_dir is not None:
+            return self._explicit_profile_dir
+        if self.engine == "chromium":
+            return _DEFAULT_CHROMIUM_PROFILE_DIR
+        return _DEFAULT_CHROME_PROFILE_DIR
+
+    def _build_launch_kwargs(self) -> dict[str, Any]:
+        self.profile_dir = self._resolve_profile_dir()
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        ignore_default_args = ["--enable-automation"]
+        launch_kwargs: dict[str, Any] = {
+            "user_data_dir": str(self.profile_dir),
+            "headless": self.headless,
+            "viewport": {"width": 1280, "height": 800},
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--no-default-browser-check",
+            ],
+        }
+        if self.engine == "chrome":
+            launch_kwargs["channel"] = "chrome"
+            if sys.platform == "darwin":
+                # Keep real Chrome Keychain encryption so native Google Sign-In cookies survive handoff.
+                ignore_default_args.extend(["--use-mock-keychain", "--password-store=basic"])
+        elif self.headless:
+            # Full Chromium new headless mode provides standard window.chrome APIs.
+            launch_kwargs["channel"] = "chromium"
+        launch_kwargs["ignore_default_args"] = ignore_default_args
+        return launch_kwargs
+
     async def _launch_context_locked(self) -> BrowserContext:
+        if self._paused:
+            raise RuntimeError(
+                "Browser is paused for native Google Sign-In. Close the Chrome sign-in window or click Finish Sign-In to resume."
+            )
         if self._playwright is None:
             self._playwright = await async_playwright().start()
 
@@ -336,26 +379,23 @@ class BrowserManager:
             self._attach_context_listeners(self._context)
             return self._context
 
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        launch_kwargs: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": self.headless,
-            "viewport": {"width": 1280, "height": 800},
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--no-default-browser-check",
-            ],
-        }
-        if self.engine == "chrome":
-            launch_kwargs["channel"] = "chrome"
-
+        launch_kwargs = self._build_launch_kwargs()
         try:
             self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
         except Exception:
             if self.engine == "chrome":
                 logger.warning("System Google Chrome channel failed; falling back to bundled Chromium.")
-                launch_kwargs.pop("channel", None)
                 self.engine = "chromium"
+                launch_kwargs = self._build_launch_kwargs()
+                try:
+                    self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+                except Exception:
+                    if launch_kwargs.pop("channel", None) is not None:
+                        self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+                    else:
+                        raise
+            elif launch_kwargs.pop("channel", None) is not None:
+                logger.warning("Chromium channel fallback to headless shell.")
                 self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
             else:
                 raise
@@ -524,6 +564,8 @@ class BrowserManager:
 
     async def subscribe_stream(self) -> tuple[asyncio.Queue[bytes], bytes | None]:
         """Register an MJPEG stream subscriber, starting CDP screencast on demand."""
+        if self._paused:
+            raise RuntimeError("Browser paused for native sign-in")
         async with self._lock:
             page = await self._get_active_page_locked()
 
@@ -631,7 +673,9 @@ class BrowserManager:
                     current_url = active.url
                 await self._close_context_locked()
 
+            self._paused = False
             self.engine = normalized
+            self.profile_dir = self._resolve_profile_dir()
             if cdp_url.strip():
                 self.cdp_url = cdp_url.strip()
             self.headless = False if self.engine == "cdp" else True
@@ -643,6 +687,62 @@ class BrowserManager:
                     await page.goto(current_url, wait_until="domcontentloaded", timeout=20000)
                 except Exception:
                     pass
+            state = await self._collect_state_locked(page)
+
+        if self._stream_subscribers:
+            await self.sync_screencast(page)
+            self.emit_meta_background(page)
+        else:
+            await self.emit_preview(page)
+        return state
+
+    async def pause_for_native_auth(self) -> dict[str, Any]:
+        """Release the Chrome profile lock so un-automated Google Chrome can perform Google Sign-In."""
+        async with self._screencast_lock:
+            self._stream_subscribers.clear()
+            await self._stop_screencast_locked()
+
+        async with self._lock:
+            current_url = self._last_url
+            if self._context is not None:
+                active = self._active_page
+                if active and not active.is_closed() and active.url.startswith(("http://", "https://")):
+                    current_url = active.url
+                else:
+                    pages = [p for p in self._context.pages if not p.is_closed()]
+                    if pages and pages[0].url.startswith(("http://", "https://")):
+                        current_url = pages[0].url
+                if current_url.startswith(("http://", "https://")):
+                    self._save_last_url(current_url)
+                await self._close_context_locked()
+            self._paused = True
+            self.profile_dir = self._resolve_profile_dir()
+
+        return {
+            "paused": True,
+            "lastUrl": current_url,
+            "profileDir": str(self.profile_dir),
+            "engine": self.engine,
+        }
+
+    async def resume_from_native_auth(self, engine: str | None = None, url: str = "") -> dict[str, Any]:
+        """Resume managed browser control after native Google Sign-In completes."""
+        async with self._lock:
+            self._paused = False
+            if engine and engine.strip().lower() in ("chromium", "chrome", "cdp"):
+                self.engine = engine.strip().lower()
+                self.headless = False if self.engine == "cdp" else True
+            self.profile_dir = self._resolve_profile_dir()
+            if self._context is not None:
+                await self._close_context_locked()
+            await self._launch_context_locked()
+            page = await self._get_active_page_locked()
+            target_url = (url or self._last_url or "").strip()
+            if self.engine != "cdp" and target_url.startswith(("http://", "https://")):
+                try:
+                    await page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
+                except Exception as exc:
+                    logger.warning("Failed to navigate to resume URL: %s", exc)
             state = await self._collect_state_locked(page)
 
         if self._stream_subscribers:

@@ -47,6 +47,7 @@ export interface BrowserModeState {
   takeoverActive: boolean;
   lastUrl: string;
   engine?: string;
+  nativeSignInActive?: boolean;
 }
 
 export interface ApprovalRequest {

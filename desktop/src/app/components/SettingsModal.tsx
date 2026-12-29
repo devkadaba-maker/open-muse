@@ -29,6 +29,7 @@ interface SettingsModalProps {
   onRefreshStatus: () => Promise<void>;
   onLaunchTerminalAuth: (kind: "gemini" | "proton-pass") => Promise<void>;
   onLaunchChromeCdp: () => Promise<{ ok: boolean; error?: string }>;
+  onGoogleSignIn: () => Promise<{ ok: boolean; error?: string }>;
   onListVaultItems: () => Promise<{ items: VaultItemMetadata[] }>;
   onAddVaultItem: (
     payload: AddVaultItemPayload
@@ -46,6 +47,7 @@ export function SettingsModal({
   onRefreshStatus,
   onLaunchTerminalAuth,
   onLaunchChromeCdp,
+  onGoogleSignIn,
   onListVaultItems,
   onAddVaultItem,
   onDeleteVaultItem,
@@ -500,18 +502,18 @@ export function SettingsModal({
                 [
                   {
                     id: "chromium" as const,
-                    title: "Background Chromium (Recommended)",
-                    desc: "Persistent headless Chromium profile; zero cursor/keyboard interruption.",
+                    title: "Background Chromium",
+                    desc: "Persistent headless Playwright Chromium with an isolated profile.",
                   },
                   {
                     id: "chrome" as const,
-                    title: "System Google Chrome",
-                    desc: "Runs your installed Google Chrome silently with an isolated Open Muse profile.",
+                    title: "System Google Chrome (Recommended on macOS)",
+                    desc: "Runs your installed Google Chrome quietly with macOS Keychain cookies — supports Google Sign-In.",
                   },
                   {
                     id: "cdp" as const,
                     title: "Attach to Chrome via CDP",
-                    desc: "Connects directly to a visible Chrome debugging window on port 9222.",
+                    desc: "Connects directly to a visible Chrome debugging window on port 9222 sharing the same Chrome profile.",
                   },
                 ] as const
               ).map((opt) => (
@@ -537,6 +539,35 @@ export function SettingsModal({
                 </label>
               ))}
             </div>
+
+            {browserEngine !== "cdp" && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#22252b] bg-[#16181d] px-3 py-2">
+                <span className="text-[11px] text-gray-400">
+                  Sign into Google once in native Chrome so Open Muse can use authenticated Google sites.
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await onGoogleSignIn();
+                    if (res.ok) {
+                      setBrowserEngine("chrome");
+                      setNotice({
+                        kind: "ok",
+                        text: "Native Chrome opened — sign into Google there, then close Chrome or click Finish Sign-In.",
+                      });
+                    } else {
+                      setNotice({
+                        kind: "error",
+                        text: res.error || "Unable to open Google Chrome for sign-in.",
+                      });
+                    }
+                  }}
+                  className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 font-medium text-emerald-200 transition-colors hover:bg-emerald-500/25"
+                >
+                  Sign in with Google (Native Chrome)
+                </button>
+              </div>
+            )}
 
             {browserEngine === "cdp" && (
               <div className="mt-3 flex items-center gap-2">

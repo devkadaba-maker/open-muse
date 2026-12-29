@@ -38,6 +38,7 @@ export interface BrowserModeState {
   takeoverActive: boolean;
   lastUrl: string;
   engine?: string;
+  nativeSignInActive?: boolean;
 }
 
 interface PendingApproval {
@@ -70,6 +71,7 @@ export class LocalBridgeServer {
   private boundPort = 0;
   private headless = true;
   private takeoverActive = false;
+  private nativeSignInActive = false;
   private lastUrl = "";
   private engine = "chromium";
   private latestPreview: BrowserPreviewPayload | null = null;
@@ -97,18 +99,23 @@ export class LocalBridgeServer {
       takeoverActive: this.takeoverActive,
       lastUrl: this.lastUrl,
       engine: this.engine,
+      nativeSignInActive: this.nativeSignInActive,
     };
   }
 
   public setBrowserMode(
     headless: boolean,
     takeoverActive: boolean,
-    engine?: string
+    engine?: string,
+    nativeSignInActive?: boolean
   ): BrowserModeState {
     this.headless = headless;
     this.takeoverActive = takeoverActive;
     if (engine) {
       this.engine = engine;
+    }
+    if (typeof nativeSignInActive === "boolean") {
+      this.nativeSignInActive = nativeSignInActive;
     }
     return this.getBrowserMode();
   }

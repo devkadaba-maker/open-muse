@@ -27,6 +27,10 @@ export interface OpenMuseBridgeApi {
   toggleBrowserTakeover: (
     takeover: boolean
   ) => Promise<{ ok: boolean; mode: BrowserModeState; error?: string }>;
+  googleSignIn: (
+    start: boolean,
+    url?: string
+  ) => Promise<{ ok: boolean; mode: BrowserModeState; error?: string }>;
   browserNavigate: (url: string) => Promise<{ ok: boolean; error?: string }>;
   browserBack: () => Promise<{ ok: boolean; error?: string }>;
   browserForward: () => Promise<{ ok: boolean; error?: string }>;

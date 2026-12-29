@@ -151,6 +151,12 @@ const api = {
   ): Promise<{ ok: boolean; mode: BrowserModeState; error?: string }> =>
     ipcRenderer.invoke("browser:takeover", { takeover }),
 
+  googleSignIn: (
+    start: boolean,
+    url?: string
+  ): Promise<{ ok: boolean; mode: BrowserModeState; error?: string }> =>
+    ipcRenderer.invoke("browser:google-signin", { start, url }),
+
   browserNavigate: (url: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("browser:navigate", { url }),
 

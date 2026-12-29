@@ -26,6 +26,7 @@ const PACKAGED_WORKSPACE_DIR = path.join(OPEN_MUSE_DATA_DIR, "workspace");
 const BRIDGE_PORT = Number(process.env.OPEN_MUSE_BRIDGE_PORT || 47821);
 const BRIDGE_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
 const PLACEHOLDER_TOKEN_PREFIX = "pst_replace_with_";
+const CHROME_APP_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 interface PersistedConfig {
   browserEngine: "chromium" | "chrome" | "cdp";
@@ -60,6 +61,9 @@ let staticServer: import("node:http").Server | null = null;
 let activeTurn: { chatId: string; handle: GeminiTurnHandle } | null = null;
 let daemonHandle: DaemonHandle | null = null;
 let daemonStartPromise: Promise<DaemonHandle | null> | null = null;
+let nativeSignInProc: ChildProcess | null = null;
+let nativeSignInResumeUrl = "";
+let nativeSignInResuming = false;
 const agySession = new AgyPersistentSession();
 
 function getMcpServerDir(): string {
@@ -137,8 +141,10 @@ function readPersistedConfig(): PersistedConfig {
   };
   const defaultVaultBackend: "keychain" | "proton-pass" =
     process.platform === "darwin" ? "keychain" : "proton-pass";
+  const defaultBrowserEngine: "chromium" | "chrome" =
+    process.platform === "darwin" && fs.existsSync(CHROME_APP_BIN) ? "chrome" : "chromium";
   const defaults: PersistedConfig = {
-    browserEngine: "chromium",
+    browserEngine: defaultBrowserEngine,
     cdpUrl: "http://127.0.0.1:9222",
     vaultBackend: defaultVaultBackend,
     protonPassVault: envMerged.PROTON_PASS_VAULT || "OpenMuse",
@@ -150,7 +156,11 @@ function readPersistedConfig(): PersistedConfig {
     }
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8")) as Partial<PersistedConfig>;
     const engine =
-      raw.browserEngine === "chrome" || raw.browserEngine === "cdp" ? raw.browserEngine : "chromium";
+      raw.browserEngine === "chrome" ||
+      raw.browserEngine === "cdp" ||
+      raw.browserEngine === "chromium"
+        ? raw.browserEngine
+        : defaultBrowserEngine;
     const vaultBackend =
       raw.vaultBackend === "proton-pass" || raw.vaultBackend === "keychain"
         ? raw.vaultBackend
@@ -899,15 +909,21 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("setup:launch-chrome-cdp", async () => {
-    const chromeAppBin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    if (!fs.existsSync(chromeAppBin)) {
+    if (!fs.existsSync(CHROME_APP_BIN)) {
       return { ok: false, error: "Google Chrome is not installed in /Applications." };
     }
-    const cdpProfile = path.join(OPEN_MUSE_DATA_DIR, "chrome-cdp-profile");
+    const cdpProfile = path.join(OPEN_MUSE_DATA_DIR, "chrome-profile");
     fs.mkdirSync(cdpProfile, { recursive: true });
+    await startBrowserDaemon();
+    await callDaemon("/control/pause");
+    const lockPath = path.join(cdpProfile, "SingletonLock");
+    for (let w = 0; w < 25; w += 1) {
+      if (!fs.existsSync(lockPath)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
     try {
       const proc = spawn(
-        chromeAppBin,
+        CHROME_APP_BIN,
         [
           "--remote-debugging-port=9222",
           `--user-data-dir=${cdpProfile}`,
@@ -932,7 +948,7 @@ function registerIpcHandlers(): void {
               engine: "cdp",
               cdpUrl: "http://127.0.0.1:9222",
             });
-            const mode = bridge?.setBrowserMode(false, true, "cdp");
+            const mode = bridge?.setBrowserMode(false, true, "cdp", false);
             if (mode) sendToRenderer("browser:mode-changed", mode);
             return { ok: true };
           }
@@ -940,8 +956,10 @@ function registerIpcHandlers(): void {
           // Wait for Chrome CDP socket
         }
       }
+      await callDaemon("/control/resume", { engine: readPersistedConfig().browserEngine });
       return { ok: false, error: "Chrome launched, but CDP port 9222 did not respond in time." };
     } catch (err) {
+      await callDaemon("/control/resume", { engine: readPersistedConfig().browserEngine });
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
@@ -989,7 +1007,7 @@ function registerIpcHandlers(): void {
     if (!bridge) {
       return {
         ok: false,
-        mode: { headless: true, takeoverActive: false, lastUrl: "" },
+        mode: { headless: true, takeoverActive: false, lastUrl: "", nativeSignInActive: false },
         error: "Bridge not initialized",
       };
     }
@@ -998,10 +1016,175 @@ function registerIpcHandlers(): void {
     const res = await callDaemon("/control/toggle-visibility", { headless: !takeover });
     const headless = typeof res.data?.headless === "boolean" ? res.data.headless : !takeover;
     const engine = typeof res.data?.engine === "string" ? res.data.engine : undefined;
-    const mode = bridge.setBrowserMode(headless, !headless, engine);
+    const mode = bridge.setBrowserMode(headless, !headless, engine, false);
     sendToRenderer("browser:mode-changed", mode);
     return { ok: res.ok, mode, error: res.error };
   });
+
+  const waitForChromeUnlock = async (profileDir: string, timeoutMs = 2500): Promise<void> => {
+    const lockPath = path.join(profileDir, "SingletonLock");
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!fs.existsSync(lockPath)) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  };
+
+  const resumeFromNativeSignIn = async () => {
+    const fallbackMode = bridge?.getBrowserMode() ?? {
+      headless: true,
+      takeoverActive: false,
+      lastUrl: "",
+      engine: "chrome",
+      nativeSignInActive: false,
+    };
+    if (nativeSignInResuming) {
+      return fallbackMode;
+    }
+    nativeSignInResuming = true;
+    try {
+      nativeSignInProc = null;
+      const cfg = readPersistedConfig();
+      if (cfg.browserEngine !== "chrome") {
+        writePersistedConfig({ ...cfg, browserEngine: "chrome" });
+      }
+      const chromeProfileDir = path.join(OPEN_MUSE_DATA_DIR, "chrome-profile");
+      await waitForChromeUnlock(chromeProfileDir, 2500);
+      await startBrowserDaemon();
+      const res = await callDaemon("/control/resume", {
+        engine: "chrome",
+        url: nativeSignInResumeUrl,
+      });
+      const headless = typeof res.data?.headless === "boolean" ? res.data.headless : true;
+      const engine = typeof res.data?.engine === "string" ? res.data.engine : "chrome";
+      const mode = bridge?.setBrowserMode(headless, !headless, engine, false) ?? {
+        headless,
+        takeoverActive: !headless,
+        lastUrl: nativeSignInResumeUrl,
+        engine,
+        nativeSignInActive: false,
+      };
+      sendToRenderer("browser:mode-changed", mode);
+      return mode;
+    } finally {
+      nativeSignInResuming = false;
+    }
+  };
+
+  ipcMain.handle(
+    "browser:google-signin",
+    async (_evt, payload: { start: boolean; url?: string }) => {
+      const currentMode = bridge?.getBrowserMode() ?? {
+        headless: true,
+        takeoverActive: false,
+        lastUrl: "",
+        engine: readPersistedConfig().browserEngine,
+        nativeSignInActive: false,
+      };
+
+      if (payload?.start) {
+        if (process.platform !== "darwin" || !fs.existsSync(CHROME_APP_BIN)) {
+          return {
+            ok: false,
+            mode: currentMode,
+            error:
+              "Google Chrome is required for native Google Sign-In. Install Google Chrome in /Applications first.",
+          };
+        }
+        if (nativeSignInProc && nativeSignInProc.exitCode === null) {
+          return { ok: true, mode: currentMode };
+        }
+
+        await startBrowserDaemon();
+        const pauseRes = await callDaemon("/control/pause");
+        const chromeProfileDir = path.join(OPEN_MUSE_DATA_DIR, "chrome-profile");
+        fs.mkdirSync(chromeProfileDir, { recursive: true });
+        await waitForChromeUnlock(chromeProfileDir, 2500);
+
+        const pausedUrl =
+          typeof pauseRes.data?.lastUrl === "string" ? pauseRes.data.lastUrl : "";
+        nativeSignInResumeUrl =
+          pausedUrl.startsWith("http://") || pausedUrl.startsWith("https://")
+            ? pausedUrl
+            : typeof payload.url === "string" && payload.url.startsWith("http")
+              ? payload.url
+              : "";
+
+        const rawCandidate = (payload.url || pausedUrl || "").trim();
+        const lowerCandidate = rawCandidate.toLowerCase();
+        const targetUrl =
+          lowerCandidate.includes("accounts.google.com") || lowerCandidate.includes("oauth")
+            ? rawCandidate
+            : "https://accounts.google.com";
+
+        const cfg = readPersistedConfig();
+        if (cfg.browserEngine !== "chrome") {
+          writePersistedConfig({ ...cfg, browserEngine: "chrome" });
+        }
+
+        const proc = spawn(
+          CHROME_APP_BIN,
+          [
+            `--user-data-dir=${chromeProfileDir}`,
+            "--no-first-run",
+            "--no-default-browser-check",
+            targetUrl,
+          ],
+          { stdio: "ignore" }
+        );
+        nativeSignInProc = proc;
+
+        const mode = bridge?.setBrowserMode(false, false, "chrome", true) ?? {
+          headless: false,
+          takeoverActive: false,
+          lastUrl: nativeSignInResumeUrl,
+          engine: "chrome",
+          nativeSignInActive: true,
+        };
+        sendToRenderer("browser:mode-changed", mode);
+
+        proc.once("exit", () => {
+          if (nativeSignInProc === proc) {
+            void resumeFromNativeSignIn();
+          }
+        });
+        proc.once("error", () => {
+          if (nativeSignInProc === proc) {
+            void resumeFromNativeSignIn();
+          }
+        });
+        return { ok: true, mode };
+      }
+
+      if (nativeSignInProc && nativeSignInProc.exitCode === null) {
+        const procToStop = nativeSignInProc;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              procToStop.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 4000);
+          procToStop.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          try {
+            procToStop.kill("SIGTERM");
+          } catch {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      }
+      const mode = await resumeFromNativeSignIn();
+      return { ok: true, mode };
+    }
+  );
 
   ipcMain.handle("browser:navigate", async (_evt, payload: { url: string }) => {
     return await callDaemon("/tool/navigate", { url: payload.url });
@@ -1420,6 +1603,14 @@ app.whenReady().then(async () => {
 app.on("before-quit", () => {
   activeTurn?.handle.abort();
   activeTurn = null;
+  if (nativeSignInProc && nativeSignInProc.exitCode === null) {
+    try {
+      nativeSignInProc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    nativeSignInProc = null;
+  }
   agySession.close();
   bridge?.denyAllPending("Application closing");
   void stopBrowserDaemon();

@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 from typing import Any
@@ -17,12 +18,18 @@ _MCP_DIR = Path(__file__).resolve().parent.parent
 if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
-from browser_manager import BrowserManager
+from browser_manager import (
+    _DEFAULT_CHROME_PROFILE_DIR,
+    _DEFAULT_CHROMIUM_PROFILE_DIR,
+    _SYSTEM_CHROME_BIN,
+    BrowserManager,
+)
 from server import (
     DaemonProxyRuntime,
     OpenMuseRuntime,
     _start_http_server,
     find_high_risk_keyword,
+    format_page_summary,
     normalize_url,
 )
 from vault import (
@@ -839,5 +846,146 @@ async def test_cdp_mjpeg_stream_and_direct_click(tmp_path: Path) -> None:
         await browser.close()
         anim_srv.shutdown()
         anim_srv.server_close()
+        bridge_srv.shutdown()
+        bridge_srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_native_chrome_keychain_cookie_handoff_and_pause_resume(tmp_path: Path) -> None:
+    import httpx
+
+    # 1. Verify profile isolation and macOS Keychain flags by engine
+    chrome_mgr = BrowserManager(engine="chrome", state_file=tmp_path / "s1.json")
+    assert chrome_mgr._resolve_profile_dir() == _DEFAULT_CHROME_PROFILE_DIR
+    chromium_mgr = BrowserManager(engine="chromium", state_file=tmp_path / "s2.json")
+    assert chromium_mgr._resolve_profile_dir() == _DEFAULT_CHROMIUM_PROFILE_DIR
+    assert "--use-mock-keychain" not in chromium_mgr._build_launch_kwargs()["ignore_default_args"] if sys.platform != "darwin" else True
+    if sys.platform == "darwin":
+        chrome_ignored = chrome_mgr._build_launch_kwargs()["ignore_default_args"]
+        assert "--enable-automation" in chrome_ignored
+        assert "--use-mock-keychain" in chrome_ignored
+        assert "--password-store=basic" in chrome_ignored
+        chromium_ignored = chromium_mgr._build_launch_kwargs()["ignore_default_args"]
+        assert "--enable-automation" in chromium_ignored
+        assert "--use-mock-keychain" not in chromium_ignored
+
+    # 2. Verify Google Sign-In detection guidance
+    formatted = format_page_summary(
+        {
+            "url": "https://accounts.google.com/v3/signin/identifier",
+            "title": "Sign in - Google Accounts",
+            "visibleText": "Couldn't sign you in. This browser or app may not be secure.",
+            "interactiveElements": [],
+        }
+    )
+    assert "[GOOGLE SIGN-IN NOTE]" in formatted
+    assert "Sign in with Google" in formatted
+
+    # 3. Verify pause -> un-automated native Chrome v11 Keychain cookie -> resume handoff & live /stream
+    class CookieSiteHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/set-auth":
+                self.send_response(200)
+                self.send_header("Set-Cookie", "google_session=verified_987; Path=/; Max-Age=3600; HttpOnly")
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<h1>Google Session Ready</h1>")
+            else:
+                cookie_val = self.headers.get("Cookie", "")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(f"COOKIE:{cookie_val}".encode())
+
+    site_srv = ThreadingHTTPServer(("127.0.0.1", 0), CookieSiteHandler)
+    threading.Thread(target=site_srv.serve_forever, daemon=True).start()
+    site_url = f"http://127.0.0.1:{site_srv.server_address[1]}"
+
+    profile_dir = tmp_path / "shared-chrome-profile"
+    bridge_srv, bridge_url, _ = _start_mock_bridge(approve_next=False)
+    browser = BrowserManager(
+        bridge_url=bridge_url,
+        profile_dir=profile_dir,
+        state_file=tmp_path / "browser-state.json",
+        headless=True,
+        engine="chrome" if sys.platform == "darwin" and _SYSTEM_CHROME_BIN.exists() else "chromium",
+    )
+    vault = ProtonPassVault(vault_name="OpenMuse", session_dir=tmp_path / "pass-session")
+    runtime = OpenMuseRuntime(browser=browser, vault=vault)
+    token = "handoff-test-tok"
+    daemon_srv, daemon_port = await _start_http_server(runtime, token, port=0, expose_tools=True)
+
+    try:
+        await runtime.navigate(f"{site_url}/check")
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            pause_resp = await client.post(
+                f"http://127.0.0.1:{daemon_port}/control/pause",
+                headers={"X-Open-Muse-Token": token},
+                json={},
+            )
+            assert pause_resp.status_code == 200
+            assert pause_resp.json()["paused"] is True
+
+            # Stream must report 503 while paused so it doesn't relaunch Chrome behind the user's back
+            paused_stream = await client.get(
+                f"http://127.0.0.1:{daemon_port}/stream",
+                headers={"X-Open-Muse-Token": token},
+            )
+            assert paused_stream.status_code == 503
+
+            if sys.platform == "darwin" and _SYSTEM_CHROME_BIN.exists():
+                proc = subprocess.run(
+                    [
+                        str(_SYSTEM_CHROME_BIN),
+                        "--headless=new",
+                        "--dump-dom",
+                        f"--user-data-dir={profile_dir}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        f"{site_url}/set-auth",
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    check=True,
+                )
+                assert b"Google Session Ready" in proc.stdout
+
+            resume_resp = await client.post(
+                f"http://127.0.0.1:{daemon_port}/control/resume",
+                headers={"X-Open-Muse-Token": token},
+                json={
+                    "engine": "chrome" if sys.platform == "darwin" and _SYSTEM_CHROME_BIN.exists() else "chromium",
+                    "url": f"{site_url}/check",
+                },
+            )
+            assert resume_resp.status_code == 200
+
+            page_text = await runtime.read_page()
+            if sys.platform == "darwin" and _SYSTEM_CHROME_BIN.exists():
+                assert "COOKIE:google_session=verified_987" in page_text
+
+            # Confirm live stream recovers cleanly after resume
+            chunks = bytearray()
+            async with client.stream(
+                "GET",
+                f"http://127.0.0.1:{daemon_port}/stream",
+                headers={"X-Open-Muse-Token": token},
+            ) as stream_resp:
+                assert stream_resp.status_code == 200
+                async for chunk in stream_resp.aiter_bytes():
+                    chunks.extend(chunk)
+                    if b"\xff\xd8" in chunks and b"\xff\xd9" in chunks:
+                        break
+            assert b"\xff\xd8" in chunks and b"\xff\xd9" in chunks
+    finally:
+        daemon_srv.close()
+        await daemon_srv.wait_closed()
+        await browser.close()
+        site_srv.shutdown()
+        site_srv.server_close()
         bridge_srv.shutdown()
         bridge_srv.server_close()

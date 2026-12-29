@@ -80,6 +80,8 @@ export default function OpenMusePage() {
     engine: "chromium",
   });
   const [togglingTakeover, setTogglingTakeover] = useState(false);
+  const [googleSignInBusy, setGoogleSignInBusy] = useState(false);
+  const [googleSignInError, setGoogleSignInError] = useState<string | null>(null);
 
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequest | null>(null);
   const [approvalSubmitting, setApprovalSubmitting] = useState(false);
@@ -149,6 +151,30 @@ export default function OpenMusePage() {
       setTogglingTakeover(false);
     }
   }, [togglingTakeover]);
+
+  const handleToggleGoogleSignIn = useCallback(async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    if (!window.openMuse || googleSignInBusy) {
+      return { ok: false, error: "Desktop bridge unavailable" };
+    }
+    setGoogleSignInBusy(true);
+    setGoogleSignInError(null);
+    try {
+      const start = !Boolean(browserMode.nativeSignInActive);
+      const result = await window.openMuse.googleSignIn(start, preview?.url);
+      if (result?.mode) {
+        setBrowserMode(result.mode);
+      }
+      if (!result?.ok && result?.error) {
+        setGoogleSignInError(result.error);
+      }
+      return { ok: Boolean(result?.ok), error: result?.error };
+    } finally {
+      setGoogleSignInBusy(false);
+    }
+  }, [browserMode.nativeSignInActive, googleSignInBusy, preview?.url]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.openMuse) {
@@ -723,7 +749,10 @@ export default function OpenMusePage() {
           mode={browserMode}
           electronReady={electronReady}
           toggling={togglingTakeover}
+          googleSignInBusy={googleSignInBusy}
+          googleSignInError={googleSignInError}
           onToggleTakeover={() => void handleToggleTakeover()}
+          onToggleGoogleSignIn={() => void handleToggleGoogleSignIn()}
           onNavigate={(url) => void window.openMuse?.browserNavigate(url)}
           onBack={() => void window.openMuse?.browserBack()}
           onForward={() => void window.openMuse?.browserForward()}
@@ -763,6 +792,9 @@ export default function OpenMusePage() {
               error: "Desktop bridge unavailable",
             }
           );
+        }}
+        onGoogleSignIn={async () => {
+          return await handleToggleGoogleSignIn();
         }}
         onListVaultItems={async () => {
           return (await window.openMuse?.listVaultItems()) ?? { items: [] };
