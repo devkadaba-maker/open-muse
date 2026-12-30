@@ -5,6 +5,7 @@ import type {
   BrowserPreviewFrame,
   ChatSession,
   ChatStreamEvent,
+  CompanionInfo,
   ImportVaultResult,
   MenuActionKind,
   OpenMuseSettings,
@@ -57,6 +58,9 @@ export interface OpenMuseBridgeApi {
   saveSettings: (
     payload: SaveSettingsPayload
   ) => Promise<{ ok: boolean; settings: OpenMuseSettings; error?: string }>;
+  getCompanionInfo: () => Promise<CompanionInfo>;
+  setCompanionEnabled: (enabled: boolean) => Promise<CompanionInfo>;
+  regenerateCompanionToken: () => Promise<CompanionInfo>;
   listVaultItems: () => Promise<{ items: VaultItemMetadata[] }>;
   addVaultItem: (
     payload: AddVaultItemPayload
@@ -73,7 +77,11 @@ export interface OpenMuseBridgeApi {
   onChatEvent: (handler: (event: ChatStreamEvent) => void) => () => void;
   onBrowserPreview: (handler: (preview: BrowserPreviewFrame) => void) => () => void;
   onApprovalRequest: (handler: (req: ApprovalRequest) => void) => () => void;
+  onApprovalResolved: (
+    handler: (payload: { requestId: string; approved: boolean }) => void
+  ) => () => void;
   onBrowserModeChanged: (handler: (mode: BrowserModeState) => void) => () => void;
+  onSessionsUpdated: (handler: () => void) => () => void;
   onMenuAction: (handler: (action: MenuActionKind) => void) => () => void;
 }
 

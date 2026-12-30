@@ -131,6 +131,15 @@ export interface ImportVaultResult {
   error?: string;
 }
 
+export interface CompanionInfo {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  urls: string[];
+  token: string;
+  pairingUri: string;
+}
+
 export type MenuActionKind =
   | "new-chat"
   | "open-settings"

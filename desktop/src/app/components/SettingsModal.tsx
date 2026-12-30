@@ -3,16 +3,20 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Copy,
   FileUp,
   Globe,
   KeyRound,
   Plus,
+  RefreshCw,
+  Smartphone,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import type {
   AddVaultItemPayload,
+  CompanionInfo,
   ImportVaultResult,
   OpenMuseSettings,
   SaveSettingsPayload,
@@ -61,6 +65,9 @@ export function SettingsModal({
   const [tokenInput, setTokenInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [launchingCdp, setLaunchingCdp] = useState(false);
+  const [companion, setCompanion] = useState<CompanionInfo | null>(null);
+  const [companionBusy, setCompanionBusy] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   // macOS Keychain Blind Vault UI state
@@ -88,6 +95,9 @@ export function SettingsModal({
     setTokenInput("");
     setNotice(null);
     void loadVaultItems();
+    if (window.openMuse?.getCompanionInfo) {
+      void window.openMuse.getCompanionInfo().then((info) => setCompanion(info));
+    }
   }, [open, settings, loadVaultItems]);
 
   useEffect(() => {
@@ -585,6 +595,116 @@ export function SettingsModal({
                 >
                   {launchingCdp ? "Launching..." : "Launch Chrome CDP"}
                 </button>
+              </div>
+            )}
+          </section>
+
+          {/* Android Companion Section */}
+          <section className="rounded-lg border border-[#262930] bg-[#111214] p-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Smartphone className="h-4 w-4 text-emerald-400" />
+                <span className="font-semibold text-gray-100">Android Companion (LAN / Tailscale)</span>
+              </div>
+              <span
+                className={`font-medium ${
+                  companion?.running ? "text-emerald-400" : "text-gray-400"
+                }`}
+              >
+                {companion?.running ? `Listening :${companion.port}` : "Disabled"}
+              </span>
+            </div>
+            <p className="mt-1.5 text-gray-400">
+              Control Open Muse from the Android app over Wi-Fi or Tailscale with zero API cost, live video streaming, and HITL approvals.
+            </p>
+
+            {companion && (
+              <div className="mt-3 flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    disabled={companionBusy}
+                    onClick={async () => {
+                      if (!window.openMuse?.setCompanionEnabled) return;
+                      setCompanionBusy(true);
+                      try {
+                        const updated = await window.openMuse.setCompanionEnabled(!companion.enabled);
+                        setCompanion(updated);
+                      } finally {
+                        setCompanionBusy(false);
+                      }
+                    }}
+                    className={`rounded-md border px-3 py-1.5 font-medium transition-colors ${
+                      companion.enabled
+                        ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                        : "border-[#2c303a] bg-[#181a1e] text-gray-300 hover:bg-[#202329]"
+                    }`}
+                  >
+                    {companion.enabled ? "Companion Enabled" : "Enable Companion"}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={companionBusy}
+                    onClick={async () => {
+                      if (!window.openMuse?.regenerateCompanionToken) return;
+                      setCompanionBusy(true);
+                      try {
+                        const updated = await window.openMuse.regenerateCompanionToken();
+                        setCompanion(updated);
+                        setNotice({ kind: "ok", text: "Generated new Android Companion token." });
+                      } finally {
+                        setCompanionBusy(false);
+                      }
+                    }}
+                    className="flex items-center gap-1.5 rounded-md border border-[#2c303a] bg-[#181a1e] px-3 py-1.5 text-gray-200 hover:bg-[#202329]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Rotate Token</span>
+                  </button>
+                </div>
+
+                {companion.enabled && (
+                  <div className="grid gap-2 rounded-md border border-[#22252b] bg-[#16181d] p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-gray-400">
+                        {companion.urls[0] || `http://127.0.0.1:${companion.port}`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(companion.pairingUri);
+                          setCopiedField("uri");
+                          setTimeout(() => setCopiedField(null), 1500);
+                        }}
+                        className="flex items-center gap-1 rounded border border-[#2c303a] bg-[#181a1e] px-2 py-1 text-[11px] text-gray-200 hover:bg-[#222630]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedField === "uri" ? "Copied Link" : "Copy Pairing Link"}</span>
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="truncate font-mono text-[11px] text-gray-400">
+                        Token: {companion.token.slice(0, 8)}••••••••{companion.token.slice(-4)}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(companion.token);
+                          setCopiedField("token");
+                          setTimeout(() => setCopiedField(null), 1500);
+                        }}
+                        className="flex items-center gap-1 rounded border border-[#2c303a] bg-[#181a1e] px-2 py-1 text-[11px] text-gray-200 hover:bg-[#222630]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedField === "token" ? "Copied Token" : "Copy Token"}</span>
+                      </button>
+                    </div>
+                    <div className="text-[11px] text-gray-500">
+                      Android Emulator on this Mac: <code className="text-gray-400">http://10.0.2.2:{companion.port}</code>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </section>

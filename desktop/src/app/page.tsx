@@ -299,6 +299,25 @@ export default function OpenMusePage() {
       setApprovalSubmitting(false);
     });
 
+    const unsubApprovalResolved = bridge.onApprovalResolved
+      ? bridge.onApprovalResolved((resolved) => {
+          setPendingApproval((cur) =>
+            cur && cur.requestId === resolved.requestId ? null : cur
+          );
+          setApprovalSubmitting(false);
+        })
+      : () => {};
+
+    const unsubSessions = bridge.onSessionsUpdated
+      ? bridge.onSessionsUpdated(() => {
+          void bridge.listSessions().then((saved) => {
+            if (Array.isArray(saved) && saved.length > 0 && !sendingRef.current) {
+              setSessions(saved);
+            }
+          });
+        })
+      : () => {};
+
     const unsubMode = bridge.onBrowserModeChanged((mode) => {
       setBrowserMode(mode);
       setTogglingTakeover(false);
@@ -320,6 +339,8 @@ export default function OpenMusePage() {
       unsubChat();
       unsubPreview();
       unsubApproval();
+      unsubApprovalResolved();
+      unsubSessions();
       unsubMode();
       unsubMenu();
     };

@@ -27,3 +27,11 @@ mcp-server/.pytest_cache/
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# Android build caches & generated artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.apk

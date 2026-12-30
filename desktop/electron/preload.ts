@@ -108,6 +108,15 @@ export type MenuActionKind =
   | "toggle-preview"
   | "toggle-takeover";
 
+export interface CompanionInfo {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  urls: string[];
+  token: string;
+  pairingUri: string;
+}
+
 function subscribe<T>(channel: string, handler: (payload: T) => void): () => void {
   const listener = (_event: Electron.IpcRendererEvent, payload: T) => {
     handler(payload);
@@ -190,6 +199,15 @@ const api = {
   ): Promise<{ ok: boolean; settings: OpenMuseSettings; error?: string }> =>
     ipcRenderer.invoke("settings:save", payload),
 
+  getCompanionInfo: (): Promise<CompanionInfo> =>
+    ipcRenderer.invoke("companion:info"),
+
+  setCompanionEnabled: (enabled: boolean): Promise<CompanionInfo> =>
+    ipcRenderer.invoke("companion:set-enabled", { enabled }),
+
+  regenerateCompanionToken: (): Promise<CompanionInfo> =>
+    ipcRenderer.invoke("companion:regenerate-token"),
+
   listVaultItems: (): Promise<{ items: VaultItemMetadata[] }> =>
     ipcRenderer.invoke("vault:list-items"),
 
@@ -229,8 +247,16 @@ const api = {
   onApprovalRequest: (handler: (req: ApprovalRequestEvent) => void): (() => void) =>
     subscribe<ApprovalRequestEvent>("approval:request", handler),
 
+  onApprovalResolved: (
+    handler: (payload: { requestId: string; approved: boolean }) => void
+  ): (() => void) =>
+    subscribe<{ requestId: string; approved: boolean }>("approval:resolved", handler),
+
   onBrowserModeChanged: (handler: (mode: BrowserModeState) => void): (() => void) =>
     subscribe<BrowserModeState>("browser:mode-changed", handler),
+
+  onSessionsUpdated: (handler: () => void): (() => void) =>
+    subscribe<void>("sessions:updated", handler),
 
   onMenuAction: (handler: (action: MenuActionKind) => void): (() => void) =>
     subscribe<MenuActionKind>("menu:action", handler),

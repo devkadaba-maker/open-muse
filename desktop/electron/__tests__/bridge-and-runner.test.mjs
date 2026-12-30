@@ -8,6 +8,7 @@ import test from "node:test";
 
 const require = createRequire(import.meta.url);
 const { LocalBridgeServer } = require("../../dist-electron/bridge.js");
+const { CompanionServer } = require("../../dist-electron/companionServer.js");
 const {
   AgyPersistentSession,
   formatToolLabel,
@@ -522,6 +523,126 @@ test("LocalBridgeServer proxies GET /stream MJPEG frames with daemon token", asy
     assert.ok(buf.includes(Buffer.from("--frame")));
     assert.ok(buf.includes(Buffer.from([0xff, 0xd8, 0xff, 0xd9])));
   } finally {
+    await bridge.close();
+    await new Promise((r) => mockDaemon.close(r));
+  }
+});
+
+test("CompanionServer enforces bearer token, proxies /api/stream, broadcasts SSE events, and handles approvals", async () => {
+  const mockDaemon = http.createServer((req, res) => {
+    if (req.url === "/stream" && req.headers["x-open-muse-token"] === "daemon-tok") {
+      res.writeHead(200, { "Content-Type": "multipart/x-mixed-replace; boundary=frame" });
+      res.write(
+        Buffer.concat([
+          Buffer.from("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n"),
+          Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+          Buffer.from("\r\n"),
+        ])
+      );
+      setTimeout(() => res.end(), 40);
+      return;
+    }
+    res.writeHead(401);
+    res.end();
+  });
+  await new Promise((r) => mockDaemon.listen(0, "127.0.0.1", r));
+  const daemonPort = mockDaemon.address().port;
+
+  const bridge = new LocalBridgeServer({ port: 0 });
+  const bridgePort = await bridge.start();
+  bridge.setMcpControl(`http://127.0.0.1:${daemonPort}`, "daemon-tok");
+
+  const token = "companion-secret-token-xyz";
+  let approvedRecord = null;
+  const companion = new CompanionServer({
+    port: 0,
+    host: "127.0.0.1",
+    getToken: () => token,
+    getBridgePort: () => bridgePort,
+    getStatus: async () => ({
+      gemini: { installed: true, authenticated: true, label: "Ready" },
+      protonPass: { connected: true, vaultName: "macOS Keychain", label: "Keychain" },
+    }),
+    getBrowserMode: () => bridge.getBrowserMode(),
+    getLatestPreview: () => ({
+      screenshot: "SHOULD_NOT_BE_SENT_IN_STATUS",
+      url: "https://example.com",
+      title: "Example",
+      headless: true,
+      engine: "chrome",
+      timestamp: "2026-12-30T00:00:00Z",
+    }),
+    getPendingApproval: () => null,
+    listSessions: () => [{ id: "c1", title: "Demo" }],
+    saveSessions: () => {},
+    deleteSession: () => {},
+    sendChat: async () => ({ started: true }),
+    abortChat: () => ({ aborted: true }),
+    setModel: (model) => ({ ok: true, settings: { model } }),
+    respondApproval: (requestId, approved) => {
+      approvedRecord = { requestId, approved };
+      return { resolved: true };
+    },
+    callDaemon: async () => ({ ok: true, output: "OK" }),
+    setTakeover: async (takeover) => ({
+      ok: true,
+      mode: bridge.setBrowserMode(!takeover, takeover, "chrome"),
+    }),
+  });
+  const cPort = await companion.start();
+  const baseUrl = `http://127.0.0.1:${cPort}`;
+
+  try {
+    const ping = await fetch(`${baseUrl}/api/ping`);
+    assert.equal(ping.status, 200);
+    const pingJson = await ping.json();
+    assert.equal(pingJson.ok, true);
+
+    const unauth = await fetch(`${baseUrl}/api/status`);
+    assert.equal(unauth.status, 401);
+
+    const statusRes = await fetch(`${baseUrl}/api/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.previewMeta.url, "https://example.com");
+    assert.equal("screenshot" in statusJson.previewMeta, false);
+
+    // Connect SSE and assert broadcast event arrives
+    const sseRes = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(token)}`);
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    companion.broadcastEvent("chat_event", { chatId: "c1", kind: "text", content: "hi" });
+    let sseText = "";
+    const dec = new TextDecoder();
+    for (let i = 0; i < 6; i += 1) {
+      const { value, done } = await reader.read();
+      if (value) sseText += dec.decode(value, { stream: true });
+      if (sseText.includes('"kind":"text"')) break;
+      if (done) break;
+    }
+    assert.match(sseText, /event: chat_event/);
+    assert.match(sseText, /"content":"hi"/);
+    await reader.cancel();
+
+    const streamRes = await fetch(`${baseUrl}/api/stream?token=${encodeURIComponent(token)}`);
+    assert.equal(streamRes.status, 200);
+    const buf = Buffer.from(await streamRes.arrayBuffer());
+    assert.ok(buf.includes(Buffer.from([0xff, 0xd8, 0xff, 0xd9])));
+
+    const approveRes = await fetch(`${baseUrl}/api/approval/respond`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ requestId: "req-1", approved: true }),
+    });
+    assert.equal(approveRes.status, 200);
+    assert.deepEqual(approvedRecord, { requestId: "req-1", approved: true });
+  } finally {
+    await companion.close();
     await bridge.close();
     await new Promise((r) => mockDaemon.close(r));
   }

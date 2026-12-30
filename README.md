@@ -134,6 +134,7 @@ open-muse/
     │   ├── main.ts              # Window lifecycle, daemon & agy pre-warming, Keychain IPC bridge
     │   ├── preload.ts           # Safe contextBridge API for the Next.js renderer
     │   ├── bridge.ts            # Local loopback HTTP server (:47821) + /stream MJPEG proxy
+    │   ├── companionServer.ts   # Token-authenticated LAN/Tailscale HTTP + SSE + MJPEG server (:47822)
     │   ├── geminiRunner.ts      # Persistent agy stream-json runner + MCP activity parser
     │   └── __tests__/
     │       └── bridge-and-runner.test.mjs
@@ -144,12 +145,27 @@ open-muse/
     │   │       ├── ChatStream.tsx      # Markdown replies + collapsible tool/vault pills
     │   │       ├── BrowserPreview.tsx  # Live MJPEG stream, interactive click/wheel, tabs, Take Over
     │   │       ├── ApprovalModal.tsx   # Blocking HITL approval modal with screenshot preview
-    │   │       └── SettingsModal.tsx   # Speed, Blind Vault importer/manager, & Browser Engine UI
+    │   │       └── SettingsModal.tsx   # Speed, Blind Vault, Browser Engine, & Android Companion UI
     │   └── types/
     │       ├── openMuse.ts
     │       └── window.d.ts
     └── scripts/
         └── generate-icon.py     # Generates macOS .icns app icon
+└── android/                     # Native Kotlin + Jetpack Compose Android Companion app
+    └── app/src/main/kotlin/com/openmuse/android/
+        ├── MainActivity.kt      # Dark UI shell + openmuse://pair deep link handling
+        ├── model/OpenMuseModels.kt
+        ├── data/ConnectionPrefs.kt
+        ├── network/
+        │   ├── MjpegStreamReader.kt
+        │   └── OpenMuseApiClient.kt
+        └── ui/
+            ├── OpenMuseViewModel.kt
+            ├── ConnectScreen.kt
+            ├── MainScreen.kt
+            ├── ChatTab.kt
+            ├── LiveBrowserTab.kt
+            └── ApprovalDialog.kt
 ```
 
 ---
@@ -202,13 +218,39 @@ Build outputs are placed in `desktop/release/`:
 
 ---
 
+## Android Companion App
+
+Control Open Muse from your Android phone over **Wi-Fi**, **Tailscale** (recommended for remote access), or **Android Emulator (`10.0.2.2:47822`)** while keeping **zero API cost (`agy`)**, **macOS Keychain Blind Vault**, **Google Sign-In Chrome cookies**, **live MJPEG video streaming**, and **HITL approval modals** running safely on your Mac.
+
+### Build & Install the APK
+
+```bash
+cd android
+./gradlew assembleDebug
+# Sideload onto a USB-debugging Android phone:
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+The debug APK is generated at `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+### Pair Android with Your Mac
+
+1. Launch **Open Muse** on your Mac and open **Settings (`⌘,`) → Android Companion (LAN / Tailscale)** (enabled by default on port `47822`).
+2. Click **Copy Pairing Link** (`openmuse://pair?url=...&token=...`) or **Copy Token**.
+3. Open **Open Muse** on Android:
+   - Tap **Paste Link** (or enter your Mac's Wi-Fi / Tailscale URL and token manually), then tap **Connect to Mac**.
+   - On an Android Emulator running on the same Mac, tap **Emulator (`10.0.2.2`)** + paste the token.
+
+---
+
 ## Verification & Tests
 
-Run the full Python and TypeScript/Electron verification suites:
+Run the Python, TypeScript/Electron, and Android test suites:
 
 ```bash
 mcp-server/.venv/bin/pytest -v mcp-server/tests/test_server.py
 npm run typecheck
 npm run test
 npm run build
+cd android && ./gradlew testDebugUnitTest assembleDebug
 ```

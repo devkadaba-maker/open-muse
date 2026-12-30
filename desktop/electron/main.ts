@@ -5,7 +5,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { LocalBridgeServer } from "./bridge";
+import { ApprovalRequestEvent, LocalBridgeServer } from "./bridge";
+import { CompanionServer, getLocalLanUrls } from "./companionServer";
 import {
   AgyPersistentSession,
   DEFAULT_AGY_MODEL,
@@ -25,6 +26,7 @@ const DAEMON_FILE = path.join(OPEN_MUSE_DATA_DIR, "daemon.json");
 const PACKAGED_WORKSPACE_DIR = path.join(OPEN_MUSE_DATA_DIR, "workspace");
 const BRIDGE_PORT = Number(process.env.OPEN_MUSE_BRIDGE_PORT || 47821);
 const BRIDGE_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
+const COMPANION_PORT = Number(process.env.OPEN_MUSE_COMPANION_PORT || 47822);
 const PLACEHOLDER_TOKEN_PREFIX = "pst_replace_with_";
 const CHROME_APP_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
@@ -34,6 +36,9 @@ interface PersistedConfig {
   vaultBackend: "keychain" | "proton-pass";
   protonPassVault: string;
   model: string;
+  companionEnabled: boolean;
+  companionPort: number;
+  companionToken: string;
 }
 
 const EAGER_MCP_TOOLS = {
@@ -57,6 +62,8 @@ interface DaemonHandle {
 
 let mainWindow: BrowserWindow | null = null;
 let bridge: LocalBridgeServer | null = null;
+let companionServer: CompanionServer | null = null;
+let latestPendingApproval: ApprovalRequestEvent | null = null;
 let staticServer: import("node:http").Server | null = null;
 let activeTurn: { chatId: string; handle: GeminiTurnHandle } | null = null;
 let daemonHandle: DaemonHandle | null = null;
@@ -149,10 +156,18 @@ function readPersistedConfig(): PersistedConfig {
     vaultBackend: defaultVaultBackend,
     protonPassVault: envMerged.PROTON_PASS_VAULT || "OpenMuse",
     model: DEFAULT_AGY_MODEL,
+    companionEnabled: true,
+    companionPort: COMPANION_PORT,
+    companionToken: "",
   };
   try {
     if (!fs.existsSync(CONFIG_FILE)) {
-      return defaults;
+      const created: PersistedConfig = {
+        ...defaults,
+        companionToken: randomBytes(32).toString("hex"),
+      };
+      writePersistedConfig(created);
+      return created;
     }
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8")) as Partial<PersistedConfig>;
     const engine =
@@ -165,7 +180,12 @@ function readPersistedConfig(): PersistedConfig {
       raw.vaultBackend === "proton-pass" || raw.vaultBackend === "keychain"
         ? raw.vaultBackend
         : defaultVaultBackend;
-    return {
+    const rawToken =
+      typeof raw.companionToken === "string" && raw.companionToken.trim()
+        ? raw.companionToken.trim()
+        : "";
+    const companionToken = rawToken || randomBytes(32).toString("hex");
+    const parsedCfg: PersistedConfig = {
       browserEngine: engine,
       cdpUrl: typeof raw.cdpUrl === "string" && raw.cdpUrl.trim() ? raw.cdpUrl.trim() : defaults.cdpUrl,
       vaultBackend,
@@ -177,15 +197,34 @@ function readPersistedConfig(): PersistedConfig {
         typeof raw.model === "string" && raw.model.trim()
           ? raw.model.trim()
           : defaults.model,
+      companionEnabled:
+        typeof raw.companionEnabled === "boolean" ? raw.companionEnabled : defaults.companionEnabled,
+      companionPort:
+        typeof raw.companionPort === "number" && raw.companionPort > 0
+          ? raw.companionPort
+          : defaults.companionPort,
+      companionToken,
     };
+    if (!rawToken) {
+      writePersistedConfig(parsedCfg);
+    }
+    return parsedCfg;
   } catch {
-    return defaults;
+    return {
+      ...defaults,
+      companionToken: randomBytes(32).toString("hex"),
+    };
   }
 }
 
 function writePersistedConfig(cfg: PersistedConfig): void {
   fs.mkdirSync(OPEN_MUSE_DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), "utf-8");
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), { encoding: "utf-8", mode: 0o600 });
+  try {
+    fs.chmodSync(CONFIG_FILE, 0o600);
+  } catch {
+    // Ignore permission update failure
+  }
 }
 
 function resolvePythonBin(): string {
@@ -689,14 +728,305 @@ function warmAgyIfReady(sessionId: string | null = null): void {
   });
 }
 
+async function buildStatusReport() {
+  const env = getAugmentedEnv();
+  const [gemini, protonPass] = await Promise.all([
+    checkGeminiStatus(env),
+    checkProtonPassStatus(env),
+  ]);
+  return {
+    gemini,
+    protonPass,
+    settings: getSettingsSnapshot(),
+  };
+}
+
+function setModelPreset(model: string) {
+  const prev = readPersistedConfig();
+  const nextModel = (model || "").trim() || DEFAULT_AGY_MODEL;
+  if (nextModel !== prev.model) {
+    writePersistedConfig({ ...prev, model: nextModel });
+    warmAgyIfReady(null);
+  }
+  return { ok: true, settings: getSettingsSnapshot() };
+}
+
+function deleteSessionById(chatId: string): void {
+  const sessions = readSessions().filter(
+    (item) =>
+      !item ||
+      typeof item !== "object" ||
+      (item as { id?: unknown }).id !== chatId
+  );
+  writeSessions(sessions);
+  companionServer?.broadcastEvent("sessions_updated", { count: sessions.length });
+}
+
+function resolveApprovalDecision(requestId: string, approved: boolean): boolean {
+  const resolved = bridge?.resolveApproval(requestId, Boolean(approved)) ?? false;
+  if (latestPendingApproval?.requestId === requestId) {
+    latestPendingApproval = null;
+  }
+  if (resolved) {
+    const payload = { requestId, approved: Boolean(approved) };
+    sendToRenderer("approval:resolved", payload);
+    companionServer?.broadcastEvent("approval_resolved", payload);
+  }
+  return resolved;
+}
+
+async function toggleBrowserTakeover(takeover: boolean) {
+  if (!bridge) {
+    return {
+      ok: false,
+      mode: { headless: true, takeoverActive: false, lastUrl: "", nativeSignInActive: false },
+      error: "Bridge not initialized",
+    };
+  }
+  await startBrowserDaemon();
+  const res = await callDaemon("/control/toggle-visibility", { headless: !takeover });
+  const headless = typeof res.data?.headless === "boolean" ? res.data.headless : !takeover;
+  const engine = typeof res.data?.engine === "string" ? res.data.engine : undefined;
+  const mode = bridge.setBrowserMode(headless, !headless, engine, false);
+  sendToRenderer("browser:mode-changed", mode);
+  companionServer?.broadcastEvent("browser_mode", mode);
+  return { ok: res.ok, mode, error: res.error };
+}
+
+async function startChatTurn(payload: {
+  chatId: string;
+  prompt: string;
+  geminiSessionId?: string | null;
+  history?: Array<{ role: "user" | "assistant"; content: string }>;
+}): Promise<{ started: boolean; error?: string }> {
+  if (activeTurn) {
+    return { started: false, error: "An agent run is already in progress." };
+  }
+  const prompt = (payload?.prompt || "").trim();
+  if (!prompt) {
+    return { started: false, error: "Prompt cannot be empty." };
+  }
+
+  ensurePackagedWorkspace();
+  const daemon = await startBrowserDaemon();
+  const cfg = readPersistedConfig();
+  const env = getAugmentedEnv();
+  const cliBin = (env.OPEN_MUSE_CLI_BIN || env.GEMINI_CLI_BIN || "agy").trim() || "agy";
+  if (daemon) {
+    env.OPEN_MUSE_DAEMON_URL = daemon.url;
+    env.OPEN_MUSE_DAEMON_TOKEN = daemon.token;
+  }
+
+  const emitChatEvent = (chatEvt: Record<string, unknown>) => {
+    sendToRenderer("chat:event", chatEvt);
+    companionServer?.broadcastEvent("chat_event", chatEvt);
+  };
+
+  const turnCallbacks = {
+    prompt,
+    projectRoot: getGeminiWorkspaceDir(),
+    sessionId: payload.geminiSessionId,
+    model: cfg.model,
+    history: payload.history,
+    geminiBin: cliBin,
+    bridgeUrl: BRIDGE_URL,
+    env,
+    onEvent: (event: import("./geminiRunner").GeminiStreamEvent) => {
+      switch (event.type) {
+        case "init":
+          emitChatEvent({
+            chatId: payload.chatId,
+            kind: "init",
+            sessionId: event.sessionId,
+          });
+          break;
+        case "text":
+          emitChatEvent({
+            chatId: payload.chatId,
+            kind: "text",
+            content: event.content,
+            delta: event.delta,
+          });
+          break;
+        case "tool_use":
+          emitChatEvent({
+            chatId: payload.chatId,
+            kind: "tool_use",
+            tool: event.tool,
+          });
+          break;
+        case "tool_result":
+          emitChatEvent({
+            chatId: payload.chatId,
+            kind: "tool_result",
+            toolId: event.id,
+            toolStatus: event.status,
+            detail: event.detail,
+          });
+          break;
+        case "error":
+          emitChatEvent({
+            chatId: payload.chatId,
+            kind: "error",
+            message: event.message,
+          });
+          break;
+        case "result":
+          if (event.sessionId) {
+            emitChatEvent({
+              chatId: payload.chatId,
+              kind: "init",
+              sessionId: event.sessionId,
+            });
+          }
+          break;
+      }
+    },
+    onDone: ({
+      exitCode,
+      sessionId,
+      stderr,
+    }: {
+      exitCode: number | null;
+      sessionId?: string;
+      stderr: string;
+    }) => {
+      if (activeTurn?.handle === handle) {
+        activeTurn = null;
+      }
+      if (exitCode !== 0 && stderr) {
+        emitChatEvent({
+          chatId: payload.chatId,
+          kind: "error",
+          message: stderr.slice(0, 600),
+        });
+      }
+      emitChatEvent({
+        chatId: payload.chatId,
+        kind: "done",
+        exitCode,
+        sessionId,
+      });
+    },
+  };
+
+  const handle = isLegacyGeminiBin(cliBin)
+    ? spawnGeminiTurn(turnCallbacks)
+    : agySession.sendTurn(turnCallbacks);
+
+  activeTurn = { chatId: payload.chatId, handle };
+  return { started: true };
+}
+
+function abortActiveChatTurn(chatId?: string): { aborted: boolean } {
+  if (activeTurn && (!chatId || activeTurn.chatId === chatId)) {
+    activeTurn.handle.abort();
+    bridge?.denyAllPending("Run aborted by user");
+    if (latestPendingApproval) {
+      const reqId = latestPendingApproval.requestId;
+      latestPendingApproval = null;
+      sendToRenderer("approval:resolved", { requestId: reqId, approved: false });
+      companionServer?.broadcastEvent("approval_resolved", {
+        requestId: reqId,
+        approved: false,
+      });
+    }
+    return { aborted: true };
+  }
+  return { aborted: false };
+}
+
+function getCompanionSnapshot() {
+  const cfg = readPersistedConfig();
+  const activePort = companionServer?.isRunning() ? companionServer.getPort() : cfg.companionPort;
+  const urls = getLocalLanUrls(activePort);
+  const primaryUrl = urls[0] || `http://127.0.0.1:${activePort}`;
+  const pairingUri = `openmuse://pair?url=${encodeURIComponent(primaryUrl)}&token=${encodeURIComponent(cfg.companionToken)}`;
+  return {
+    enabled: cfg.companionEnabled,
+    running: Boolean(companionServer?.isRunning()),
+    port: activePort,
+    urls,
+    token: cfg.companionToken,
+    pairingUri,
+  };
+}
+
+async function syncCompanionServerLifecycle(): Promise<void> {
+  const cfg = readPersistedConfig();
+  if (!cfg.companionEnabled) {
+    if (companionServer) {
+      await companionServer.close();
+      companionServer = null;
+    }
+    return;
+  }
+  if (companionServer?.isRunning()) {
+    return;
+  }
+  const srv = new CompanionServer({
+    port: cfg.companionPort || COMPANION_PORT,
+    getToken: () => readPersistedConfig().companionToken,
+    getBridgePort: () => bridge?.getPort() || BRIDGE_PORT,
+    getStatus: async () => await buildStatusReport(),
+    getBrowserMode: () =>
+      bridge?.getBrowserMode() ?? {
+        headless: true,
+        takeoverActive: false,
+        lastUrl: "",
+        engine: readPersistedConfig().browserEngine,
+        nativeSignInActive: false,
+      },
+    getLatestPreview: () => bridge?.getLatestPreview() ?? null,
+    getPendingApproval: () => latestPendingApproval,
+    listSessions: () => readSessions(),
+    saveSessions: (sessions) => {
+      writeSessions(sessions);
+      sendToRenderer("sessions:updated", null);
+      companionServer?.broadcastEvent("sessions_updated", { count: sessions.length });
+    },
+    deleteSession: (chatId) => {
+      deleteSessionById(chatId);
+      sendToRenderer("sessions:updated", null);
+    },
+    sendChat: async (payload) => await startChatTurn(payload),
+    abortChat: (chatId) => abortActiveChatTurn(chatId),
+    setModel: (model) => setModelPreset(model),
+    respondApproval: (requestId, approved) => ({
+      resolved: resolveApprovalDecision(requestId, approved),
+    }),
+    callDaemon: async (endpoint, body) => {
+      await startBrowserDaemon();
+      return await callDaemon(endpoint, body);
+    },
+    setTakeover: async (takeover) => await toggleBrowserTakeover(takeover),
+  });
+  await srv.start();
+  companionServer = srv;
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle("status:check", async () => {
-    const env = getAugmentedEnv();
-    const [gemini, protonPass] = await Promise.all([
-      checkGeminiStatus(env),
-      checkProtonPassStatus(env),
-    ]);
-    return { gemini, protonPass };
+    const report = await buildStatusReport();
+    return { gemini: report.gemini, protonPass: report.protonPass };
+  });
+
+  ipcMain.handle("companion:info", () => getCompanionSnapshot());
+
+  ipcMain.handle("companion:set-enabled", async (_evt, payload: { enabled: boolean }) => {
+    const prev = readPersistedConfig();
+    writePersistedConfig({ ...prev, companionEnabled: Boolean(payload?.enabled) });
+    await syncCompanionServerLifecycle();
+    return getCompanionSnapshot();
+  });
+
+  ipcMain.handle("companion:regenerate-token", () => {
+    const prev = readPersistedConfig();
+    writePersistedConfig({
+      ...prev,
+      companionToken: randomBytes(32).toString("hex"),
+    });
+    return getCompanionSnapshot();
   });
 
   ipcMain.handle("settings:get", () => getSettingsSnapshot());
@@ -728,6 +1058,7 @@ function registerIpcHandlers(): void {
           ? String((payload as { model?: unknown }).model).trim()
           : prev.model;
       const nextCfg: PersistedConfig = {
+        ...prev,
         browserEngine: nextEngine,
         cdpUrl: (payload.cdpUrl || prev.cdpUrl || "http://127.0.0.1:9222").trim(),
         vaultBackend: nextBackend,
@@ -971,22 +1302,17 @@ function registerIpcHandlers(): void {
       return { ok: false };
     }
     writeSessions(sessions);
+    companionServer?.broadcastEvent("sessions_updated", { count: sessions.length });
     return { ok: true };
   });
 
   ipcMain.handle("sessions:delete", (_evt, payload: { chatId: string }) => {
-    const sessions = readSessions().filter(
-      (item) =>
-        !item ||
-        typeof item !== "object" ||
-        (item as { id?: unknown }).id !== payload.chatId
-    );
-    writeSessions(sessions);
+    deleteSessionById(payload.chatId);
     return { ok: true };
   });
 
   ipcMain.handle("approval:respond", (_evt, payload: { requestId: string; approved: boolean }) => {
-    const resolved = bridge?.resolveApproval(payload.requestId, Boolean(payload.approved)) ?? false;
+    const resolved = resolveApprovalDecision(payload.requestId, Boolean(payload.approved));
     return { resolved };
   });
 
@@ -1003,22 +1329,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("browser:takeover", async (_evt, payload: { takeover: boolean }) => {
-    const takeover = Boolean(payload?.takeover);
-    if (!bridge) {
-      return {
-        ok: false,
-        mode: { headless: true, takeoverActive: false, lastUrl: "", nativeSignInActive: false },
-        error: "Bridge not initialized",
-      };
-    }
-
-    await startBrowserDaemon();
-    const res = await callDaemon("/control/toggle-visibility", { headless: !takeover });
-    const headless = typeof res.data?.headless === "boolean" ? res.data.headless : !takeover;
-    const engine = typeof res.data?.engine === "string" ? res.data.engine : undefined;
-    const mode = bridge.setBrowserMode(headless, !headless, engine, false);
-    sendToRenderer("browser:mode-changed", mode);
-    return { ok: res.ok, mode, error: res.error };
+    return await toggleBrowserTakeover(Boolean(payload?.takeover));
   });
 
   const waitForChromeUnlock = async (profileDir: string, timeoutMs = 2500): Promise<void> => {
@@ -1203,13 +1514,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("settings:set-model", (_evt, payload: { model: string }) => {
-    const prev = readPersistedConfig();
-    const nextModel = (payload?.model || "").trim() || DEFAULT_AGY_MODEL;
-    if (nextModel !== prev.model) {
-      writePersistedConfig({ ...prev, model: nextModel });
-      warmAgyIfReady(null);
-    }
-    return { ok: true, settings: getSettingsSnapshot() };
+    return setModelPreset(payload?.model || "");
   });
 
   ipcMain.handle("chat:prepare", (_evt, payload: { geminiSessionId?: string | null }) => {
@@ -1256,128 +1561,12 @@ function registerIpcHandlers(): void {
         history?: Array<{ role: "user" | "assistant"; content: string }>;
       }
     ) => {
-      if (activeTurn) {
-        return { started: false, error: "An agent run is already in progress." };
-      }
-      const prompt = (payload?.prompt || "").trim();
-      if (!prompt) {
-        return { started: false, error: "Prompt cannot be empty." };
-      }
-
-      ensurePackagedWorkspace();
-      const daemon = await startBrowserDaemon();
-      const cfg = readPersistedConfig();
-      const env = getAugmentedEnv();
-      const cliBin = (env.OPEN_MUSE_CLI_BIN || env.GEMINI_CLI_BIN || "agy").trim() || "agy";
-      if (daemon) {
-        env.OPEN_MUSE_DAEMON_URL = daemon.url;
-        env.OPEN_MUSE_DAEMON_TOKEN = daemon.token;
-      }
-
-      const turnCallbacks = {
-        prompt,
-        projectRoot: getGeminiWorkspaceDir(),
-        sessionId: payload.geminiSessionId,
-        model: cfg.model,
-        history: payload.history,
-        geminiBin: cliBin,
-        bridgeUrl: BRIDGE_URL,
-        env,
-        onEvent: (event: import("./geminiRunner").GeminiStreamEvent) => {
-          switch (event.type) {
-            case "init":
-              sendToRenderer("chat:event", {
-                chatId: payload.chatId,
-                kind: "init",
-                sessionId: event.sessionId,
-              });
-              break;
-            case "text":
-              sendToRenderer("chat:event", {
-                chatId: payload.chatId,
-                kind: "text",
-                content: event.content,
-                delta: event.delta,
-              });
-              break;
-            case "tool_use":
-              sendToRenderer("chat:event", {
-                chatId: payload.chatId,
-                kind: "tool_use",
-                tool: event.tool,
-              });
-              break;
-            case "tool_result":
-              sendToRenderer("chat:event", {
-                chatId: payload.chatId,
-                kind: "tool_result",
-                toolId: event.id,
-                toolStatus: event.status,
-                detail: event.detail,
-              });
-              break;
-            case "error":
-              sendToRenderer("chat:event", {
-                chatId: payload.chatId,
-                kind: "error",
-                message: event.message,
-              });
-              break;
-            case "result":
-              if (event.sessionId) {
-                sendToRenderer("chat:event", {
-                  chatId: payload.chatId,
-                  kind: "init",
-                  sessionId: event.sessionId,
-                });
-              }
-              break;
-          }
-        },
-        onDone: ({
-          exitCode,
-          sessionId,
-          stderr,
-        }: {
-          exitCode: number | null;
-          sessionId?: string;
-          stderr: string;
-        }) => {
-          if (activeTurn?.handle === handle) {
-            activeTurn = null;
-          }
-          if (exitCode !== 0 && stderr) {
-            sendToRenderer("chat:event", {
-              chatId: payload.chatId,
-              kind: "error",
-              message: stderr.slice(0, 600),
-            });
-          }
-          sendToRenderer("chat:event", {
-            chatId: payload.chatId,
-            kind: "done",
-            exitCode,
-            sessionId,
-          });
-        },
-      };
-
-      const handle = isLegacyGeminiBin(cliBin)
-        ? spawnGeminiTurn(turnCallbacks)
-        : agySession.sendTurn(turnCallbacks);
-
-      activeTurn = { chatId: payload.chatId, handle };
-      return { started: true };
+      return await startChatTurn(payload);
     }
   );
 
   ipcMain.handle("chat:abort", (_evt, payload: { chatId: string }) => {
-    if (activeTurn && activeTurn.chatId === payload?.chatId) {
-      activeTurn.handle.abort();
-      bridge?.denyAllPending("Run aborted by user");
-      return { aborted: true };
-    }
-    return { aborted: false };
+    return abortActiveChatTurn(payload?.chatId);
   });
 }
 
@@ -1570,8 +1759,18 @@ app.whenReady().then(async () => {
     port: BRIDGE_PORT,
     onPreview: (preview) => {
       sendToRenderer("browser:preview", preview);
+      companionServer?.broadcastEvent("preview_meta", {
+        url: preview.url,
+        title: preview.title,
+        headless: preview.headless,
+        engine: preview.engine,
+        streamActive: preview.streamActive,
+        tabs: preview.tabs ?? [],
+        timestamp: preview.timestamp,
+      });
     },
     onApprovalRequest: (req) => {
+      latestPendingApproval = req;
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (mainWindow.isMinimized()) {
           mainWindow.restore();
@@ -1579,11 +1778,13 @@ app.whenReady().then(async () => {
         mainWindow.focus();
       }
       sendToRenderer("approval:request", req);
+      companionServer?.broadcastEvent("approval_request", req);
     },
   });
   bridge.setBrowserMode(initialCfg.browserEngine !== "cdp", initialCfg.browserEngine === "cdp", initialCfg.browserEngine);
 
   await bridge.start();
+  await syncCompanionServerLifecycle().catch(() => {});
   registerIpcHandlers();
   await createWindow();
 
@@ -1612,8 +1813,10 @@ app.on("before-quit", () => {
     nativeSignInProc = null;
   }
   agySession.close();
+  latestPendingApproval = null;
   bridge?.denyAllPending("Application closing");
   void stopBrowserDaemon();
+  void companionServer?.close();
   void bridge?.close();
   if (staticServer) {
     staticServer.close();
